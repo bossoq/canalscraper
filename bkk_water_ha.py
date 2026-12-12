@@ -20,12 +20,16 @@ with its arrival time, so replaying old readings onto a state topic records them
 all at once and draws a flat line ending in a jump. History has to go in as
 statistics instead.
 
-Because the whole 48h goes in every round, and an import overwrites any hour it
-already holds, gaps heal themselves: a run of failed fetches leaves a hole, and
-the first round that succeeds afterwards fills it back in. That only mends the
-statistics store, which is what a Statistics graph card and ApexCharts read -
-the History card reads states, a separate store with no API for writing the
+Because the whole 48h is offered every round, and an import overwrites any hour
+it already holds, gaps heal themselves: a run of failed fetches leaves a hole,
+and the first round that succeeds afterwards fills it back in. That only mends
+the statistics store, which is what a Statistics graph card and ApexCharts read
+- the History card reads states, a separate store with no API for writing the
 past, so a hole there stays.
+
+Offered, not sent: the import stops at the newest hour Home Assistant has
+compiled for the sensor itself. An hour sent ahead of that breaks HA's hourly
+statistics for every entity it has - see import_statistics.
 
 Requires: pip install requests beautifulsoup4 paho-mqtt websocket-client
 Needs bkk_water_scraper.py in the same folder, and HA 2025.11 or newer.
@@ -36,6 +40,7 @@ import os
 import sys
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 import websocket
 from paho.mqtt import publish
@@ -62,8 +67,8 @@ def hourly_stats(rows: list[dict]) -> list[dict]:
     """5-minute readings -> one mean/min/max bucket per hour, the only shape HA stores.
 
     Long-term statistics are hourly and every `start` must sit on the hour. The
-    newest bucket is still filling when we send it; the next round re-sends the
-    same hour and HA overwrites it, so partial hours correct themselves.
+    newest bucket is still filling; import_statistics holds it back until HA
+    has compiled that hour itself.
     """
     buckets = defaultdict(list)
     for r in rows:
@@ -156,13 +161,50 @@ def find_entity_id(ws, msg_id: int, uid: str) -> str:
     )
 
 
+def newest_hour_held(ws, msg_id: int, entity_id: str, since: str) -> Optional[datetime]:
+    """The start of the newest hourly statistic HA holds for the entity, None if it has none.
+
+    `since` only bounds the query. Nothing newer than it means nothing to
+    anchor on, which is the same answer as no statistics at all.
+    """
+    result = ws_command(ws, msg_id, {
+        "type": "recorder/statistics_during_period",
+        "start_time": since,
+        "statistic_ids": [entity_id],
+        "period": "hour",
+        "types": ["mean"],
+    })
+    rows = result.get(entity_id) or []
+    if not rows:
+        return None
+    # `start` comes back as epoch milliseconds, not the ISO string it goes in as.
+    return datetime.fromtimestamp(max(r["start"] for r in rows) / 1000, tz=timezone.utc)
+
+
 def import_statistics(ha_url: str, token: str, station_id: int,
-                      stats: list[dict], timeout: int = 30) -> str:
-    """Write the hourly buckets onto the MQTT sensor's own statistic id, and return it.
+                      stats: list[dict], timeout: int = 30) -> tuple:
+    """Write the hourly buckets onto the MQTT sensor's own statistic id.
+
+    Returns the entity id and the buckets that went in, which is not all of
+    them - see below.
 
     Onto the entity's id rather than an external "canalscraper:..." one, which
     is what this used to do: external statistics are invisible to the entity
     picker, the history graph and the chart cards, so nothing could plot them.
+
+    The price of sharing the id is sharing it with the recorder. The sensor has
+    a state_class, so ten seconds after every hour ends HA compiles that hour
+    for it - and for every other sensor, in one transaction of plain inserts.
+    If a row of ours is already sitting on that hour the insert hits the unique
+    index and the whole transaction rolls back: no hourly statistics for any
+    entity in the house, every hour, with one "duplicate key" line in the log
+    to show for it. So only hours up to the newest one HA already holds go in.
+    At or behind that point an import is an update or fills a hole HA will
+    never revisit; ahead of it is the hour HA has yet to write.
+
+    That makes HA's own compile the clock: the hour in progress and the one
+    just ended wait for it, and a sensor HA has never compiled gets nothing
+    until its first hour is in, up to an hour after the entity appears.
     """
     ws_url = (ha_url.rstrip("/")
               .replace("https://", "wss://", 1)
@@ -176,10 +218,14 @@ def import_statistics(ha_url: str, token: str, station_id: int,
         # rejects a reused id on a connection, and only the caller that owns the
         # connection can know what has already gone over it.
         entity_id = find_entity_id(ws, 1, unique_id(station_id))
+        newest = newest_hour_held(ws, 2, entity_id, stats[0]["start"])
+        ready = [s for s in stats if newest and datetime.fromisoformat(s["start"]) <= newest]
+        if not ready:
+            return entity_id, ready
         # Every field here mirrors the row the recorder keeps for the entity
         # itself. They share one statistics_meta row, so a field that disagrees
         # is not a second opinion, it overwrites HA's own.
-        ws_command(ws, 2, {
+        ws_command(ws, 3, {
             "type": "recorder/import_statistics",
             "metadata": {
                 "has_sum": False,
@@ -196,9 +242,9 @@ def import_statistics(ha_url: str, token: str, station_id: int,
                 "unit_of_measurement": UNIT,
                 "unit_class": UNIT_CLASS,
             },
-            "stats": stats,
+            "stats": ready,
         })
-        return entity_id
+        return entity_id, ready
     finally:
         ws.close()
 
@@ -226,7 +272,8 @@ def main():
         print(json.dumps({"mqtt": msgs, "statistics_tail": stats[-3:]}, ensure_ascii=False, indent=2))
         print(f"{len(stats)} hourly buckets, {stats[0]['start']} .. {stats[-1]['start']} (last 3 shown)")
         print(f"would import onto the entity carrying unique_id {unique_id(args.station_id)}, "
-              "looked up from the registry at send time")
+              "looked up from the registry at send time, up to the newest hour "
+              "Home Assistant has compiled for it")
         return
 
     mqtt_host = os.environ.get("MQTT_HOST")
@@ -241,8 +288,13 @@ def main():
 
     ha_url, token = os.environ.get("HA_URL"), os.environ.get("HA_TOKEN")
     if ha_url and token:
-        entity_id = import_statistics(ha_url, token, args.station_id, stats)
-        print(f"Imported {len(stats)} hourly statistics onto {entity_id}")
+        entity_id, sent = import_statistics(ha_url, token, args.station_id, stats)
+        if sent:
+            print(f"Imported {len(sent)} of {len(stats)} hourly statistics onto {entity_id}, "
+                  f"through {sent[-1]['start']}")
+        else:
+            print(f"Imported nothing onto {entity_id}: Home Assistant has not compiled "
+                  "an hour for it inside the page's window yet")
     else:
         print("HA_URL/HA_TOKEN unset, skipping the statistics import", file=sys.stderr)
 

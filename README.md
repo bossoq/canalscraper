@@ -61,8 +61,7 @@ unavailable rather than sitting on a stale value if scrapes keep failing.
 **48h of history.** Goes in as hourly long-term statistics over HA's WebSocket API, onto the live
 sensor's *own* statistic id — so the sensor and its history are one entity, not two things to plot
 side by side. Statistics are hourly, so the 5-minute readings are aggregated into mean/min/max
-buckets; the newest bucket is still filling when it is sent, and the next round overwrites it, so
-partial hours correct themselves. Needs **HA 2025.11 or newer** — the metadata uses `mean_type`,
+buckets. Needs **HA 2025.11 or newer** — the metadata uses `mean_type`,
 which replaced `has_mean`, and HA removes `has_mean` in 2026.11.
 
 This is why it needs `MQTT_HOST` as well: writing onto the sensor's statistic id means first knowing
@@ -71,10 +70,20 @@ the UI moves it again. So the import looks the entity up in HA's registry by the
 discovery config publishes, which is the one handle that never moves. No MQTT entity, nothing to
 look up, and it fails with a message saying so rather than writing statistics no entity owns.
 
-**Gaps heal themselves.** The whole 48h window goes in every round and an import overwrites any hour
-it already holds, so a run of failed scrapes leaves a hole and the first round that succeeds
-afterwards fills it back in — up to 48h of catching up, free, because the page carries that window
-anyway. Two limits: the repair is at hourly resolution, and it only mends the **statistics** store.
+**Only hours Home Assistant has already compiled.** The sensor has a `state_class`, so HA writes
+its own hourly row for it ten seconds after each hour ends — in the same transaction as the rows
+of every other sensor. A row imported for that hour beforehand makes that insert fail, and HA then
+drops the hour for *all* entities, every hour, with only a `duplicate key value violates unique
+constraint "ix_statistics_statistic_id_start_ts"` line in its log. So each round asks HA for the
+newest hour it holds for the sensor and imports up to that hour and no further: the hour in
+progress and the one just ended wait until HA has compiled them, then get overwritten with the
+page's values. A brand-new station gets its 48h once HA has compiled its first hour, up to an hour
+after the entity appears.
+
+**Gaps heal themselves.** The whole 48h window, up to that newest hour, goes in every round and an
+import overwrites any hour it already holds, so a run of failed scrapes leaves a hole and the first
+round that succeeds afterwards fills it back in — up to 48h of catching up, free, because the page
+carries that window anyway. Two limits: the repair is at hourly resolution, and it only mends the **statistics** store.
 The History card and the logbook read *states*, a separate store with no API for writing the past,
 so a hole there stays a hole. Use a Statistics graph card (or ApexCharts with `statistics:`) for the
 view that self-repairs.
